@@ -105,12 +105,24 @@ def analyse(history_code, match):
     for column, label, k in zip(st.columns(3), (f"{home} win", "Draw", f"{away} win"), "HDA"):
         column.metric(label, f"{final[k]:.0%}")
     total = np.add.outer(np.arange(11), np.arange(11))
+    st.write(f"**Double chance:** {home} or draw {final['H'] + final['D']:.0%}, "
+             f"{away} or draw {final['A'] + final['D']:.0%}")
     st.write(f"**Expected goals:** {goals[0]:.1f} - {goals[1]:.1f}")
-    st.write(f"**Over 2.5 goals:** {grid[total > 2.5].sum():.0%}")
+    for line in (1.5, 2.5, 3.5):
+        st.write(f"**Over {line} goals:** {grid[total > line].sum():.0%}")
     st.write(f"**Both teams score:** {grid[1:, 1:].sum():.0%}")
+    st.write(f"**Clean sheet:** {home} {grid[:, 0].sum():.0%}, {away} {grid[0, :].sum():.0%}")
     top = np.argsort(grid, axis=None)[::-1][:3]
     st.write("**Likeliest scores:** " + ", ".join(
         f"{i}-{j} ({grid[i, j]:.0%})" for i, j in zip(*np.unravel_index(top, grid.shape))))
+    if {"HTHG", "HTAG"} <= set(data.columns):
+        share = (data["HTHG"] + data["HTAG"]).sum() / (data["FTHG"] + data["FTAG"]).sum()
+        half = app.outcomes(app.score_grid(goals[0] * share, goals[1] * share))
+        st.write(f"**Half-time:** {home} {half['H']:.0%}, draw {half['D']:.0%}, {away} {half['A']:.0%}")
+    for label, h_col, a_col in (("corners", "HC", "AC"), ("yellow cards", "HY", "AY")):
+        if {h_col, a_col} <= set(data.columns):
+            h, a = app.expected(data, home, away, h_col, a_col, date)
+            st.write(f"**Expected {label}:** {home} {h:.1f}, {away} {a:.1f}")
     st.caption(f"Newest result used: {data['when'].max().date()}. Chances, not certainties.")
 
 

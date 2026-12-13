@@ -3,6 +3,7 @@
 Set your free football-data.org key in FOOTBALL_DATA_KEY, then:  streamlit run web.py
 """
 import difflib
+import html
 import json
 import os
 import re
@@ -90,9 +91,9 @@ def analyse(history_code, match):
         sides = []
         for side in ("homeTeam", "awayTeam"):
             names = [n for n in (match[side].get("shortName"), match[side].get("name")) if n]
-            found = match_team(names, teams)
+            found = match_team(names, teams) if names else None
             if not found:
-                st.error(f"No history found for {names[-1]}. It may be newly promoted.")
+                st.error("No history found for one of these teams. It may be newly promoted.")
                 return
             sides.append(found)
         home, away = sides
@@ -101,69 +102,193 @@ def analyse(history_code, match):
         stats = app.outcomes(grid)
         learned = app.ml_chances(data, history_code, home, away, date, None)
 
-    final = {k: (stats[k] + learned.get(k, 0)) / 2 for k in "HDA"}
-    for column, label, k in zip(st.columns(3), (f"{home} win", "Draw", f"{away} win"), "HDA"):
-        column.metric(label, f"{final[k]:.0%}")
+    h, d, a = ((stats[k] + learned.get(k, 0)) / 2 for k in "HDA")
+    show(f"""<div class="card"><h3>Who takes it?</h3>
+    <div class="rope"><i style="width:{h:.1%}"></i><i style="width:{d:.1%}"></i><i style="width:{a:.1%}"></i></div>
+    <div class="odds"><div><b>{h:.0%}</b>{esc(home)} win</div><div><b>{d:.0%}</b>Draw</div>
+    <div><b>{a:.0%}</b>{esc(away)} win</div></div></div>""")
+
     total = np.add.outer(np.arange(11), np.arange(11))
-    st.write(f"**Double chance:** {home} or draw {final['H'] + final['D']:.0%}, "
-             f"{away} or draw {final['A'] + final['D']:.0%}")
-    st.write(f"**Expected goals:** {goals[0]:.1f} - {goals[1]:.1f}")
-    for line in (1.5, 2.5, 3.5):
-        st.write(f"**Over {line} goals:** {grid[total > line].sum():.0%}")
-    st.write(f"**Both teams score:** {grid[1:, 1:].sum():.0%}")
-    st.write(f"**Clean sheet:** {home} {grid[:, 0].sum():.0%}, {away} {grid[0, :].sum():.0%}")
+    rows = [("Double chance", f"{home} or draw {h + d:.0%}, {away} or draw {a + d:.0%}"),
+            ("Expected goals", f"{goals[0]:.1f} - {goals[1]:.1f}")]
+    rows += [(f"Over {n} goals", f"{grid[total > n].sum():.0%}") for n in (1.5, 2.5, 3.5)]
     top = np.argsort(grid, axis=None)[::-1][:3]
-    st.write("**Likeliest scores:** " + ", ".join(
-        f"{i}-{j} ({grid[i, j]:.0%})" for i, j in zip(*np.unravel_index(top, grid.shape))))
+    rows += [("Both teams score", f"{grid[1:, 1:].sum():.0%}"),
+             ("Clean sheet", f"{home} {grid[:, 0].sum():.0%}, {away} {grid[0, :].sum():.0%}"),
+             ("Likeliest scores", ", ".join(f"{i}-{j} ({grid[i, j]:.0%})"
+              for i, j in zip(*np.unravel_index(top, grid.shape))))]
+    extras = []
     if {"HTHG", "HTAG"} <= set(data.columns):
         share = (data["HTHG"] + data["HTAG"]).sum() / (data["FTHG"] + data["FTAG"]).sum()
         half = app.outcomes(app.score_grid(goals[0] * share, goals[1] * share))
-        st.write(f"**Half-time:** {home} {half['H']:.0%}, draw {half['D']:.0%}, {away} {half['A']:.0%}")
+        extras.append(("Half-time", f"{home} {half['H']:.0%}, draw {half['D']:.0%}, {away} {half['A']:.0%}"))
     for label, h_col, a_col in (("corners", "HC", "AC"), ("yellow cards", "HY", "AY")):
         if {h_col, a_col} <= set(data.columns):
-            h, a = app.expected(data, home, away, h_col, a_col, date)
-            st.write(f"**Expected {label}:** {home} {h:.1f}, {away} {a:.1f}")
+            x, y = app.expected(data, home, away, h_col, a_col, date)
+            extras.append((f"Expected {label}", f"{home} {x:.1f}, {away} {y:.1f}"))
+    for tab, items in zip(st.tabs(["Goals and scores", "Match extras"]), (rows, extras)):
+        with tab:
+            show('<div class="card">' + "".join(
+                f'<p class="row"><span>{k}</span><b>{esc(v)}</b></p>' for k, v in items) + "</div>")
     st.caption(f"Newest result used: {data['when'].max().date()}. Chances, not certainties.")
 
 
-st.title("Match predictor")
+def esc(text):
+    return html.escape(str(text))
+
+
+def show(markup):
+    st.markdown(" ".join(line.strip() for line in markup.splitlines()), unsafe_allow_html=True)
+
+
+def season_so_far(history_code):
+    today = pd.Timestamp.today().normalize()
+    with LOCK:
+        data = app.fetch(history_code, today + pd.Timedelta(days=1))
+    year = today.year if today.month >= 7 else today.year - 1
+    return data[data["when"] >= pd.Timestamp(year, 7, 1)].sort_values("when")
+
+
+def standings(data):
+    table = {}   # team: [played, goal difference, points]
+    for m in data.itertuples():
+        for team, scored, conceded in ((m.HomeTeam, m.FTHG, m.FTAG), (m.AwayTeam, m.FTAG, m.FTHG)):
+            row = table.setdefault(team, [0, 0, 0])
+            row[0] += 1
+            row[1] += int(scored - conceded)
+            row[2] += 3 if scored > conceded else 1 if scored == conceded else 0
+    order = sorted(table.items(), key=lambda t: (t[1][2], t[1][1]), reverse=True)
+    body = "".join(f"<tr><td>{n}</td><td>{esc(t)}</td><td>{p}</td><td>{gd:+d}</td><td><b>{pts}</b></td></tr>"
+                   for n, (t, (p, gd, pts)) in enumerate(order, 1))
+    show(f'<div class="card"><table><tr><th></th><th>Team</th><th>P</th><th>GD</th><th>Pts</th></tr>{body}</table></div>')
+
+
+def last_games(data, match):
+    names = set(data["HomeTeam"]) | set(data["AwayTeam"])
+    for side in ("homeTeam", "awayTeam"):
+        team = match_team([n for n in (match[side].get("shortName"), match[side].get("name")) if n], names)
+        if not team:
+            continue
+        games = data[(data["HomeTeam"] == team) | (data["AwayTeam"] == team)].tail(5).iloc[::-1]
+        lines = ""
+        for m in games.itertuples():
+            diff = (m.FTHG - m.FTAG) * (1 if m.HomeTeam == team else -1)
+            mark = "W" if diff > 0 else "L" if diff < 0 else "D"
+            lines += (f'<p class="row"><span>{esc(m.HomeTeam)} {int(m.FTHG)}-{int(m.FTAG)} '
+                      f'{esc(m.AwayTeam)}</span><em class="{mark}">{mark}</em></p>')
+        show(f'<div class="card"><h3>{esc(team)}, last 5</h3>{lines}</div>')
+
+
+def name_of(match, side):
+    return match[side].get("shortName") or match[side].get("name") or "To be decided"
+
+
+def kickoff_text(match):
+    if match["status"] in ("IN_PLAY", "PAUSED"):
+        return "🔴 Live"
+    kickoff = datetime.fromisoformat(match["utcDate"].replace("Z", "+00:00"))
+    local = kickoff.astimezone(timezone(timedelta(hours=5, minutes=45)))
+    return f"{local:%a %d %b, %H:%M} Nepal time"
+
+
+CSS = """<style>
+@import url('https://fonts.googleapis.com/css2?family=Mukta:wght@400;600;800&family=Teko:wght@600&display=swap');
+.stApp, header[data-testid="stHeader"] {background:#EEF3F1;}
+.stApp, .stApp p, .stApp label, .stApp h3, .stApp button {color:#14231F; font-family:Mukta,sans-serif;}
+.block-container {max-width:1400px; padding-top:3.5rem;}
+.brand {background:#0F5C4E; border-radius:18px; padding:14px 24px; border-bottom:6px solid #F2A900;}
+.stApp .brand b {font:600 44px Teko,sans-serif; color:#F2A900; margin-right:16px;}
+.stApp .brand span {color:#fff; font-size:18px;}
+.card {background:#fff; border-radius:16px; padding:16px; margin:8px 0; overflow-x:auto;}
+.score {display:grid; grid-template-columns:1fr auto 1fr; align-items:center; text-align:center; gap:8px;}
+.badge {width:72px; height:72px; margin:auto; border-radius:50%; border:6px solid #EEF3F1;
+  background:#0F5C4E; font:600 32px/64px Teko,sans-serif;}
+.stApp .badge {color:#fff;} .score div:last-child .badge {background:#C8385A;}
+.score strong {font:600 64px Teko,sans-serif;}
+.rope {display:flex; height:18px; border-radius:9px; overflow:hidden;}
+.rope i:nth-child(1), .W {background:#0F5C4E;} .rope i:nth-child(2), .D {background:#F2A900;}
+.rope i:nth-child(3), .L {background:#C8385A;}
+.odds {display:flex; justify-content:space-between; text-align:center; gap:8px;}
+.odds b {display:block; font:600 36px Teko,sans-serif;}
+.row {display:flex; justify-content:space-between; gap:12px; border-bottom:1px solid #EEF3F1;}
+.row b {text-align:right;} .row em {font-style:normal; border-radius:6px; padding:0 8px; height:24px;}
+.stApp .row em.W, .stApp .row em.L {color:#fff;}
+table {width:100%; font-size:14px;} td, th {border:0 !important; padding:4px !important;}
+.stButton button, .stApp [data-baseweb="select"] > div, .stApp input {background:#fff; color:#14231F;
+  border-color:#D5E0DC;}
+[data-baseweb="popover"] ul, [data-baseweb="popover"] li {background:#fff; color:#14231F;}
+.stButton button[kind="primary"] {background:#0F5C4E; border-color:#F2A900;}
+.stApp .stButton button[kind="primary"] p {color:#fff;}
+</style>"""
+
+st.set_page_config(page_title="Anuman", page_icon="⚽", layout="wide")
+show(CSS)
+show('<div class="brand"><b>Anuman</b><span>Read the game. Respect the surprise.</span></div>')
 key = os.environ.get("FOOTBALL_DATA_KEY")
 if not key:
     st.error("Set FOOTBALL_DATA_KEY first (free key from football-data.org).")
     st.stop()
 
-search = st.text_input("Search a league")
-found = [n for n in LEAGUES if search.lower() in n.lower()]
-if not found:
-    st.info("League not available. Clear the box to see them all.")
-    st.stop()
-league = st.selectbox("League", found)
-fixture_code, history_code = LEAGUES[league]
+left, middle, right = st.columns([1.1, 2, 1.1], gap="medium")
+with left:
+    search = st.text_input("Search a league")
+    found = [n for n in LEAGUES if search.lower() in n.lower()]
+    if not found:
+        st.info("League not available. Clear the box to see them all.")
+        st.stop()
+    league = st.selectbox("League", found)
+    fixture_code, history_code = LEAGUES[league]
+    try:
+        matches = fixtures(fixture_code, key)
+    except OSError as error:
+        st.error(f"Could not get matches: {error}")
+        st.stop()
+    if not matches:
+        st.info("No live or upcoming matches in the next 9 days.")
+    ids = [m["id"] for m in matches]
+    if ids and st.session_state.get("picked") not in ids:
+        st.session_state["picked"] = ids[0]
+    with st.container(height=640):
+        for m in matches:
+            st.button(f"{name_of(m, 'homeTeam')} vs {name_of(m, 'awayTeam')}  \n{kickoff_text(m)}",
+                      key=m["id"], width="stretch",
+                      type="primary" if st.session_state["picked"] == m["id"] else "secondary",
+                      on_click=st.session_state.update, kwargs={"picked": m["id"]})
 
-try:
-    matches = fixtures(fixture_code, key)
-except OSError as error:
-    st.error(f"Could not get matches: {error}")
-    st.stop()
-if not matches:
-    st.info("No live or upcoming matches in the next 9 days.")
+match = next((m for m in matches if m["id"] == st.session_state.get("picked")), None)
+season = None
+if history_code:
+    try:
+        season = season_so_far(history_code)
+    except (Exception, SystemExit) as error:
+        right.error(f"Could not load the season: {error}")
 
-for m in matches:
-    kickoff = datetime.fromisoformat(m["utcDate"].replace("Z", "+00:00"))
-    local = kickoff.astimezone(timezone(timedelta(hours=5, minutes=45)))
-    home, away = (m[s].get("name") or "To be decided" for s in ("homeTeam", "awayTeam"))
-    live = m["status"] in ("IN_PLAY", "PAUSED")
-    when = "🔴 LIVE" if live else f"{local:%a %d %b, %H:%M} Nepal time"
-    if st.button(f"{home} vs {away}  |  {when}", key=m["id"], width="stretch"):
-        st.session_state["picked"] = m["id"]
-    if st.session_state.get("picked") == m["id"]:
+with middle:
+    if match:
+        home, away = name_of(match, "homeTeam"), name_of(match, "awayTeam")
+        live = match["status"] in ("IN_PLAY", "PAUSED")
+        goals = match.get("score", {}).get("fullTime", {})
+        centre = f"{goals.get('home')} : {goals.get('away')}" if live and goals.get("home") is not None else "vs"
+        show(f"""<div class="card"><div class="score">
+        <div><div class="badge">{esc(home[:2])}</div><b>{esc(home)}</b></div>
+        <div><strong>{centre}</strong><br>{kickoff_text(match)}</div>
+        <div><div class="badge">{esc(away[:2])}</div><b>{esc(away)}</b></div></div></div>""")
         if not history_code:
             st.warning("Fixtures only: this competition has no analysis yet.")
-            continue
-        if live:
-            st.warning("This is the pre-match view. It ignores the current score.")
-        try:
-            with st.spinner("Analysing..."):
-                analyse(history_code, m)
-        except (Exception, SystemExit) as error:
-            st.error(f"Analysis failed: {error}")
+        else:
+            if live:
+                st.warning("This is the pre-match view. It ignores the current score.")
+            try:
+                with st.spinner("Analysing..."):
+                    analyse(history_code, match)
+            except (Exception, SystemExit) as error:
+                st.error(f"Analysis failed: {error}")
+
+with right:
+    if season is not None and len(season):
+        table_tab, form_tab = st.tabs(["Standings", "Last games"])
+        with table_tab:
+            standings(season)
+        with form_tab:
+            if match:
+                last_games(season, match)

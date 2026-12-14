@@ -14,6 +14,8 @@ import pandas as pd
 df = pd.read_csv(sys.argv[1])
 df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, format="mixed")
 df = df.sort_values("Date")
+if "Season" in df.columns:
+    df["Season"] = df["Season"].ffill()
 has_shots = {"HST", "AST"} <= set(df.columns)
 
 ratings = None
@@ -44,7 +46,10 @@ def player_rating(team, date):
     return latest["rating"].nlargest(11).mean()
 
 
-def season_of(date):
+def season_of(m):
+    if hasattr(m, "Season"):
+        return m.Season
+    date = m.Date
     return date.year if date.month >= 7 else date.year - 1
 
 
@@ -52,7 +57,7 @@ def facts(m):
     """Everything we know before kick-off."""
     h, a = m.HomeTeam, m.AwayTeam
     row = {"date": m.Date.date(), "home": h, "away": a, "elo_diff": elo[h] - elo[a]}
-    standings = table.get(season_of(m.Date), {})
+    standings = table.get(season_of(m), {})
     order = sorted(standings, key=lambda t: standings[t][:3], reverse=True)
 
     for side, team in (("home", h), ("away", a)):
@@ -95,7 +100,7 @@ def learn(m):
     elo[h] += change
     elo[a] -= change
 
-    season = table.setdefault(season_of(m.Date), {})
+    season = table.setdefault(season_of(m), {})
     for team, side, scored, conceded in ((h, "home", hg, ag), (a, "away", ag, hg)):
         points = 3 if scored > conceded else 1 if scored == conceded else 0
         form[team].append((points, scored, conceded))

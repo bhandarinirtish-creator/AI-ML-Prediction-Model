@@ -206,7 +206,7 @@ def season_so_far(history_code):
     return data[data["when"] >= pd.Timestamp(year, 7, 1)].sort_values("when")
 
 
-def standings(data):
+def standings(data, logos):
     table = {}   # team: [played, goal difference, points]
     for m in data.itertuples():
         for team, scored, conceded in ((m.HomeTeam, m.FTHG, m.FTAG), (m.AwayTeam, m.FTAG, m.FTHG)):
@@ -215,7 +215,7 @@ def standings(data):
             row[1] += int(scored - conceded)
             row[2] += 3 if scored > conceded else 1 if scored == conceded else 0
     order = sorted(table.items(), key=lambda t: (t[1][2], t[1][1]), reverse=True)
-    body = "".join(f"<tr><td>{n}</td><td>{esc(t)}</td><td>{p}</td><td>{gd:+d}</td><td><b>{pts}</b></td></tr>"
+    body = "".join(f"<tr><td>{n}</td><td>{small_logo(logos, t)}{esc(t)}</td><td>{p}</td><td>{gd:+d}</td><td><b>{pts}</b></td></tr>"
                    for n, (t, (p, gd, pts)) in enumerate(order, 1))
     show(f'<div class="card"><table><tr><th></th><th>Team</th><th>P</th><th>GD</th><th>Pts</th></tr>{body}</table></div>')
 
@@ -238,6 +238,41 @@ def last_games(data, match):
 
 def name_of(match, side):
     return match[side].get("shortName") or match[side].get("name") or "To be decided"
+
+
+def crest(match, side):
+    """Logo link sent by the fixture service; empty if it sent none."""
+    link = match[side].get("crest") or ""
+    return link if link.startswith("https://") else ""
+
+
+def badge(match, side):
+    link = crest(match, side)
+    if link:
+        return f'<img class="logo" src="{esc(link)}" alt="">'
+    return f'<div class="badge">{esc(name_of(match, side)[:2])}</div>'
+
+
+def with_logo(match, side):
+    """Name with a small logo, for the match buttons."""
+    link = crest(match, side)
+    return (f"![]({link}) " if link else "") + name_of(match, side)
+
+
+def team_logos(matches, names):
+    """History spelling of each team -> logo link."""
+    logos = {}
+    for match in matches:
+        for side in ("homeTeam", "awayTeam"):
+            options = [n for n in (match[side].get("shortName"), match[side].get("name")) if n]
+            found = match_team(options, names)
+            if found and crest(match, side):
+                logos[found] = crest(match, side)
+    return logos
+
+
+def small_logo(logos, team):
+    return f'<img class="mini" src="{esc(logos[team])}" alt=""> ' if team in logos else ""
 
 
 def kickoff_text(match):
@@ -263,6 +298,8 @@ CSS = """<style>
 .badge {width:72px; height:72px; margin:auto; border-radius:50%; border:6px solid #EEF3F1;
   background:#0F5C4E; font:600 32px/64px Teko,sans-serif;}
 .stApp .badge {color:#fff;} .score div:last-child .badge {background:#C8385A;}
+.logo {width:84px; height:84px; object-fit:contain; display:block; margin:auto;}
+.mini {width:18px; height:18px; object-fit:contain; vertical-align:middle;}
 .score strong {font:600 64px Teko,sans-serif;}
 .rope {display:flex; height:18px; border-radius:9px; overflow:hidden;}
 .rope i:nth-child(1), .W {background:#0F5C4E;} .rope i:nth-child(2), .D {background:#F2A900;}
@@ -323,7 +360,7 @@ with left:
         st.session_state["picked"] = ids[0]
     with st.container(height=640):
         for m in matches:
-            st.button(f"{name_of(m, 'homeTeam')} vs {name_of(m, 'awayTeam')}  \n{kickoff_text(m)}",
+            st.button(f"{with_logo(m, 'homeTeam')} vs {with_logo(m, 'awayTeam')}  \n{kickoff_text(m)}",
                       key=m["id"], width="stretch",
                       type="primary" if st.session_state["picked"] == m["id"] else "secondary",
                       on_click=st.session_state.update, kwargs={"picked": m["id"]})
@@ -343,9 +380,9 @@ with middle:
         goals = match.get("score", {}).get("fullTime", {})
         centre = f"{goals.get('home')} : {goals.get('away')}" if live and goals.get("home") is not None else "vs"
         show(f"""<div class="card"><div class="score">
-        <div><div class="badge">{esc(home[:2])}</div><b>{esc(home)}</b></div>
+        <div>{badge(match, "homeTeam")}<b>{esc(home)}</b></div>
         <div><strong>{centre}</strong><br>{kickoff_text(match)}</div>
-        <div><div class="badge">{esc(away[:2])}</div><b>{esc(away)}</b></div></div></div>""")
+        <div>{badge(match, "awayTeam")}<b>{esc(away)}</b></div></div></div>""")
         if not history_code:
             st.warning("Fixtures only: this competition has no analysis yet.")
         else:
@@ -361,7 +398,8 @@ with right:
     if season is not None and len(season):
         table_tab, form_tab = st.tabs(["Standings", "Last games"])
         with table_tab:
-            standings(season)
+            logos = team_logos(matches, set(season["HomeTeam"]) | set(season["AwayTeam"]))
+            standings(season, logos)
         with form_tab:
             if match:
                 last_games(season, match)

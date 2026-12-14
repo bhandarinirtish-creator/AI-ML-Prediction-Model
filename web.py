@@ -8,6 +8,7 @@ import json
 import os
 import re
 import threading
+import time
 import unicodedata
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -44,7 +45,24 @@ ALIASES = {
     "nec": "Nijmegen", "pec zwolle": "Zwolle", "fortuna sittard": "For Sittard",
 }
 EXTRA_WORDS = {"fc", "afc", "cf", "sc", "ac", "ssc", "as", "ss", "us", "1"}
-NEPAL = timezone(timedelta(hours=5, minutes=45))
+# more leagues: results from football-data.co.uk, no extra key needed
+MORE = {
+    "E2": "League One (England)", "E3": "League Two (England)", "EC": "National League (England)",
+    "SC0": "Premiership (Scotland)", "SC1": "Championship (Scotland)", "SC2": "League One (Scotland)",
+    "SC3": "League Two (Scotland)", "D2": "2. Bundesliga (Germany)", "I2": "Serie B (Italy)",
+    "SP2": "Segunda División (Spain)", "F2": "Ligue 2 (France)", "B1": "Pro League (Belgium)",
+    "T1": "Süper Lig (Turkey)", "G1": "Super League (Greece)",
+}
+EXTRA = {   # one file per country
+    "ARG": "Argentina", "AUT": "Austria", "CHN": "China", "DNK": "Denmark", "FIN": "Finland",
+    "IRL": "Ireland", "JPN": "Japan", "MEX": "Mexico", "NOR": "Norway", "POL": "Poland",
+    "ROU": "Romania", "RUS": "Russia", "SWE": "Sweden", "SWZ": "Switzerland", "USA": "USA (MLS)",
+}
+LEAGUES.update({name: (None, code) for code, name in MORE.items()})
+LEAGUES.update({f"Top league ({name})": (None, f"X_{code}") for code, name in EXTRA.items()})
+LEAGUES["Brasileirão (Brazil)"] = ("BSA", "X_BRA")
+SITE = "https://www.football-data.co.uk/"
+
 LOCK = threading.Lock()   # one analysis at a time, because they share cache files
 
 
@@ -83,10 +101,46 @@ def fixtures(code, key):
     return [m for m in matches if m["status"] in ("SCHEDULED", "TIMED", "IN_PLAY", "PAUSED")]
 
 
+def download(path, file):
+    """Save a copy of a file and refresh it after 12 hours."""
+    app.CACHE.mkdir(exist_ok=True)
+    target = app.CACHE / file
+    if not target.exists() or time.time() - target.stat().st_mtime > 12 * 3600:
+        request = urllib.request.Request(SITE + path, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            target.write_bytes(reply.read())
+    return pd.read_csv(target, encoding="utf-8-sig", encoding_errors="replace", on_bad_lines="skip")
+
+
+def load(code, date):
+    """Past results for any league, all with the same column names."""
+    if not code.startswith("X_"):
+        return app.fetch(code, date)
+    data = download(f"new/{code[2:]}.csv", f"{code}.csv")
+    data = data.rename(columns={"Home": "HomeTeam", "Away": "AwayTeam", "HG": "FTHG", "AG": "FTAG"})
+    data = data[["Season", "Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"]].dropna()
+    when = pd.to_datetime(data["Date"], dayfirst=True, format="mixed")
+    data = data.assign(when=when)
+    return data[(data["when"] < date) & (data["when"] > date - pd.DateOffset(years=6))]
+
+
+def listed_fixtures(code):
+    """Coming matches for the extra European divisions."""
+    table = download("fixtures.csv", "fixtures.csv")
+    matches = []
+    for n, m in table[table["Div"] == code].iterrows():
+        uk = pd.to_datetime(f"{m['Date']} {m['Time']}", dayfirst=True).tz_localize("Europe/London")
+        if uk > pd.Timestamp.now(tz="UTC"):
+            matches.append({"id": f"{code}-{n}", "utcDate": uk.tz_convert("UTC").isoformat(),
+                            "status": "TIMED", "homeTeam": {"name": m["HomeTeam"]},
+                            "awayTeam": {"name": m["AwayTeam"]}})
+    return matches
+
+
 def analyse(history_code, match):
     date = pd.Timestamp(match["utcDate"][:10])
     with LOCK:
-        data = app.fetch(history_code, date)
+        data = load(history_code, date)
         recent = data[data["when"] > date - pd.Timedelta(days=400)]
         teams = set(recent["HomeTeam"]) | set(recent["AwayTeam"])
         sides = []
@@ -145,7 +199,9 @@ def show(markup):
 def season_so_far(history_code):
     today = pd.Timestamp.today().normalize()
     with LOCK:
-        data = app.fetch(history_code, today + pd.Timedelta(days=1))
+        data = load(history_code, today + pd.Timedelta(days=1))
+    if "Season" in data.columns and len(data):
+        return data[data["Season"] == data.sort_values("when")["Season"].iloc[-1]].sort_values("when")
     year = today.year if today.month >= 7 else today.year - 1
     return data[data["when"] >= pd.Timestamp(year, 7, 1)].sort_values("when")
 
@@ -180,258 +236,132 @@ def last_games(data, match):
         show(f'<div class="card"><h3>{esc(team)}, last 5</h3>{lines}</div>')
 
 
-# ---------- names, times and crests ----------
-
 def name_of(match, side):
     return match[side].get("shortName") or match[side].get("name") or "To be decided"
 
 
-def short_of(match, side):
-    team = match[side]
-    return team.get("tla") or (team.get("shortName") or team.get("name") or "TBD")[:3].upper()
-
-
-def is_live(match):
-    return match["status"] in ("IN_PLAY", "PAUSED")
-
-
-def kickoff(match):
-    return datetime.fromisoformat(match["utcDate"].replace("Z", "+00:00"))
-
-
-def local_kickoff(match):
-    return kickoff(match).astimezone(NEPAL)
-
-
 def kickoff_text(match):
-    if is_live(match):
-        return "Live"
-    return f"{local_kickoff(match):%a %d %b, %H:%M} Nepal time"
-
-
-def countdown(match):
-    if is_live(match):
-        return "LIVE NOW"
-    left = kickoff(match) - datetime.now(timezone.utc)
-    if left.total_seconds() <= 0:
-        return "STARTING"
-    if left.days >= 1:
-        return f"{left.days} DAY{'S' if left.days > 1 else ''} TO MATCH"
-    hours = left.seconds // 3600
-    return f"{hours}H TO MATCH" if hours else f"{left.seconds // 60} MIN TO MATCH"
-
-
-def crest(match, side, size=56):
-    """The team's own crest from football-data.org, or its initials if none is given."""
-    url = match[side].get("crest")
-    if url:
-        return (f'<img class="crest" src="{esc(url)}" alt="{esc(name_of(match, side))}" '
-                f'style="width:{size}px;height:{size}px">')
-    return (f'<div class="crest fallback" style="width:{size}px;height:{size}px;'
-            f'line-height:{size}px">{esc(short_of(match, side)[:2])}</div>')
-
-
-def hero(match):
-    live = is_live(match)
-    goals = match.get("score", {}).get("fullTime", {})
-    local = local_kickoff(match)
-    if live and goals.get("home") is not None:
-        centre = f"<strong>{goals['home']} : {goals['away']}</strong><small>Live</small>"
-    else:
-        centre = f"<strong>{local:%H:%M}</strong><small>{local:%a, %d %b} · Nepal time</small>"
-    competition = match.get("competition", {}).get("name", "")
-    matchday = f"Matchday {match['matchday']}" if match.get("matchday") else ""
-    pill_class = "pill live" if live else "pill"
-    show(f"""<div class="hero">
-    <div class="herotop"><span>{esc(competition)}</span><span>{esc(matchday)}</span></div>
-    <span class="{pill_class}">{esc(countdown(match))}</span>
-    <div class="herobody">
-      <div class="side"><div class="ring">{crest(match, 'homeTeam', 92)}</div>
-        <b>{esc(name_of(match, 'homeTeam'))}</b><small>{esc(short_of(match, 'homeTeam'))} (H)</small></div>
-      <div class="mid">{centre}</div>
-      <div class="side"><div class="ring">{crest(match, 'awayTeam', 92)}</div>
-        <b>{esc(name_of(match, 'awayTeam'))}</b><small>{esc(short_of(match, 'awayTeam'))} (A)</small></div>
-    </div></div>""")
-
-
-def upcoming_card(match):
-    local = local_kickoff(match)
-    stamp = '<span class="pill live">LIVE</span>' if is_live(match) else f"{local:%a %d} · {local:%H:%M}"
-    competition = match.get("competition", {}).get("name", "")
-    show(f"""<div class="upcard"><div class="upstamp">{stamp}</div>
-    <div class="upteams">{crest(match, 'homeTeam', 40)}<span class="vs">VS</span>{crest(match, 'awayTeam', 40)}</div>
-    <div class="upnames"><span>{esc(short_of(match, 'homeTeam'))} (H)</span>
-    <span>{esc(short_of(match, 'awayTeam'))} (A)</span></div>
-    <div class="upleague">{esc(competition)}</div></div>""")
-
-
-def pick_filter(matches, choice):
-    today = datetime.now(NEPAL).date()
-    if choice == "Today":
-        return [m for m in matches if local_kickoff(m).date() == today or is_live(m)]
-    if choice == "Tomorrow":
-        return [m for m in matches if local_kickoff(m).date() == today + timedelta(days=1)]
-    return matches
+    if match["status"] in ("IN_PLAY", "PAUSED"):
+        return "🔴 Live"
+    if str(match["id"]).startswith("pick"):
+        return "Your pick"
+    kickoff = datetime.fromisoformat(match["utcDate"].replace("Z", "+00:00"))
+    local = kickoff.astimezone(timezone(timedelta(hours=5, minutes=45)))
+    return f"{local:%a %d %b, %H:%M} Nepal time"
 
 
 CSS = """<style>
-@import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;800&display=swap');
-.stApp {background:linear-gradient(135deg,#E3E9F5 0%,#A9B7CE 55%,#CBD4E4 100%); background-attachment:fixed;}
-header[data-testid="stHeader"] {background:transparent;}
-.stApp, .stApp p, .stApp label, .stApp h3, .stApp button, .stApp span {color:#1B2540; font-family:Manrope,sans-serif;}
-.block-container {max-width:1400px; padding-top:3rem;}
-
-/* top bar */
-.brand {display:flex; align-items:baseline; gap:12px; padding:6px 4px;}
-.stApp .brand b {font-size:32px; font-weight:800; color:#4A67E0; letter-spacing:-.5px;}
-.stApp .brand span {font-size:14px; color:#4B5775;}
-
-/* glass panels */
-.card {background:rgba(255,255,255,.55); backdrop-filter:blur(14px); border-radius:16px;
-  padding:16px; margin:8px 0; overflow-x:auto; box-shadow:0 6px 24px rgba(40,55,95,.08);}
-.card h3 {margin:0 0 10px; font-size:18px;}
-
-/* featured match */
-.hero {position:relative; border-radius:18px; padding:16px 24px 28px; margin-bottom:12px; overflow:hidden;
-  background:radial-gradient(circle at 20% 20%,#5E6B8C 0%,#2D3652 60%,#1E2540 100%);}
-.stApp .hero, .stApp .hero span, .stApp .hero b, .stApp .hero strong, .stApp .hero small {color:#fff;}
-.herotop {display:flex; justify-content:space-between; font-size:13px; opacity:.85;
-  border-bottom:1px solid rgba(255,255,255,.2); padding-bottom:10px;}
-.pill {display:inline-block; font-size:11px; font-weight:800; padding:2px 10px; border-radius:6px;
-  background:#E8EDFB; letter-spacing:.3px;}
-.stApp .pill {color:#4A67E0;}
-.pill.live {background:#E0444E;} .stApp .pill.live {color:#fff;}
-.hero > .pill {position:absolute; left:50%; top:46px; transform:translateX(-50%);}
-.herobody {display:grid; grid-template-columns:1fr auto 1fr; align-items:center; text-align:center;
-  gap:12px; margin-top:34px;}
-.side b {display:block; font-size:24px; font-weight:800; margin-top:10px;}
-.side small {opacity:.75;}
-.ring {width:116px; height:116px; margin:auto; border-radius:50%; background:rgba(255,255,255,.2);
-  display:flex; align-items:center; justify-content:center;
-  box-shadow:0 0 0 6px rgba(255,255,255,.08);}
-.mid strong {display:block; font-size:44px; font-weight:800; line-height:1.1;}
-.mid small {opacity:.8;}
-.crest {object-fit:contain; border-radius:50%; background:#fff; padding:6px; box-sizing:border-box;}
-.crest.fallback {background:#4A67E0; color:#fff; text-align:center; font-weight:800; padding:0;}
-.stApp .crest.fallback {color:#fff;}
-
-/* upcoming list */
-.stApp .upttl {font-size:20px; font-weight:800; margin:4px 0 6px;}
-.upcard {background:rgba(255,255,255,.4); border-radius:14px; padding:12px; text-align:center;
-  margin:6px 0; transition:background .15s;}
-.upstamp {font-size:12px; font-weight:600; text-align:left; color:#4B5775;}
-.upteams {display:flex; justify-content:center; align-items:center; gap:18px; margin:6px 0;}
-.vs {font-size:11px; font-weight:600; color:#6B7794;}
-.upnames {display:flex; justify-content:space-around; font-size:13px; font-weight:800;
-  border-bottom:1px solid rgba(27,37,64,.12); padding-bottom:6px;}
-.upleague {font-size:12px; color:#4B5775; padding-top:6px;}
-[class*="st-key-match_"], [class*="st-key-sel_"] {position:relative; gap:0;}
-[class*="st-key-match_"] [data-testid="stElementContainer"]:has(button),
-[class*="st-key-sel_"] [data-testid="stElementContainer"]:has(button)
-  {position:absolute; inset:0; z-index:2; margin:0;}
-[class*="st-key-match_"] [data-testid="stButton"], [class*="st-key-sel_"] [data-testid="stButton"],
-[class*="st-key-match_"] button, [class*="st-key-sel_"] button {width:100%; height:100%; opacity:0; cursor:pointer;}
-[class*="st-key-match_"]:hover .upcard {background:rgba(255,255,255,.7);}
-[class*="st-key-sel_"] .upcard {background:#fff; box-shadow:0 4px 16px rgba(74,103,224,.25);}
-
-/* odds and rows */
-.rope {display:flex; height:16px; border-radius:8px; overflow:hidden;}
-.rope i:nth-child(1), .W {background:#4A67E0;} .rope i:nth-child(2), .D {background:#9AA6C4;}
-.rope i:nth-child(3), .L {background:#E0444E;}
-.odds {display:flex; justify-content:space-between; text-align:center; gap:8px; margin-top:8px;}
-.odds b {display:block; font-size:30px; font-weight:800;}
-.row {display:flex; justify-content:space-between; gap:12px; border-bottom:1px solid rgba(27,37,64,.1);}
+@import url('https://fonts.googleapis.com/css2?family=Mukta:wght@400;600;800&family=Teko:wght@600&display=swap');
+.stApp, header[data-testid="stHeader"] {background:#EEF3F1;}
+.stApp, .stApp p, .stApp label, .stApp h3, .stApp button {color:#14231F; font-family:Mukta,sans-serif;}
+.block-container {max-width:1400px; padding-top:3.5rem;}
+.brand {background:#0F5C4E; border-radius:18px; padding:14px 24px; border-bottom:6px solid #F2A900;}
+.stApp .brand b {font:600 44px Teko,sans-serif; color:#F2A900; margin-right:16px;}
+.stApp .brand span {color:#fff; font-size:18px;}
+.card {background:#fff; border-radius:16px; padding:16px; margin:8px 0; overflow-x:auto;}
+.score {display:grid; grid-template-columns:1fr auto 1fr; align-items:center; text-align:center; gap:8px;}
+.badge {width:72px; height:72px; margin:auto; border-radius:50%; border:6px solid #EEF3F1;
+  background:#0F5C4E; font:600 32px/64px Teko,sans-serif;}
+.stApp .badge {color:#fff;} .score div:last-child .badge {background:#C8385A;}
+.score strong {font:600 64px Teko,sans-serif;}
+.rope {display:flex; height:18px; border-radius:9px; overflow:hidden;}
+.rope i:nth-child(1), .W {background:#0F5C4E;} .rope i:nth-child(2), .D {background:#F2A900;}
+.rope i:nth-child(3), .L {background:#C8385A;}
+.odds {display:flex; justify-content:space-between; text-align:center; gap:8px;}
+.odds b {display:block; font:600 36px Teko,sans-serif;}
+.row {display:flex; justify-content:space-between; gap:12px; border-bottom:1px solid #EEF3F1;}
 .row b {text-align:right;} .row em {font-style:normal; border-radius:6px; padding:0 8px; height:24px;}
 .stApp .row em.W, .stApp .row em.L {color:#fff;}
 table {width:100%; font-size:14px;} td, th {border:0 !important; padding:4px !important;}
-
-/* controls */
-.stButton button, .stApp [data-baseweb="select"] > div, .stApp input {background:rgba(255,255,255,.7);
-  color:#1B2540; border-color:rgba(27,37,64,.12); border-radius:10px;}
-[data-baseweb="popover"] ul, [data-baseweb="popover"] li {background:#fff; color:#1B2540;}
-.stTabs [aria-selected="true"] {color:#4A67E0;}
-.stTabs [data-baseweb="tab-highlight"] {background:#4A67E0;}
-@media (max-width:900px) {.side b {font-size:18px;} .mid strong {font-size:32px;} .ring {width:88px; height:88px;}}
+.stButton button, .stApp [data-baseweb="select"] > div, .stApp input {background:#fff; color:#14231F;
+  border-color:#D5E0DC;}
+[data-baseweb="popover"] ul, [data-baseweb="popover"] li {background:#fff; color:#14231F;}
+.stButton button[kind="primary"] {background:#0F5C4E; border-color:#F2A900;}
+.stApp .stButton button[kind="primary"] p {color:#fff;}
 </style>"""
 
 st.set_page_config(page_title="Anuman", page_icon="⚽", layout="wide")
 show(CSS)
+show('<div class="brand"><b>Anuman</b><span>Read the game. Respect the surprise.</span></div>')
 key = os.environ.get("FOOTBALL_DATA_KEY")
 if not key:
     st.error("Set FOOTBALL_DATA_KEY first (free key from football-data.org).")
     st.stop()
 
-brand, search_box, league_box = st.columns([1.3, 1, 1], gap="medium", vertical_alignment="bottom")
-with brand:
-    show('<div class="brand"><b>Anuman</b><span>Read the game. Respect the surprise.</span></div>')
-with search_box:
+left, middle, right = st.columns([1.1, 2, 1.1], gap="medium")
+with left:
     search = st.text_input("Search a league")
-found = [n for n in LEAGUES if search.lower() in n.lower()]
-if not found:
-    st.info("League not available. Clear the box to see them all.")
-    st.stop()
-with league_box:
+    found = [n for n in LEAGUES if search.lower() in n.lower()]
+    if not found:
+        st.info("League not available. Clear the box to see them all.")
+        st.stop()
     league = st.selectbox("League", found)
-fixture_code, history_code = LEAGUES[league]
-try:
-    matches = fixtures(fixture_code, key)
-except OSError as error:
-    st.error(f"Could not get matches: {error}")
-    st.stop()
+    fixture_code, history_code = LEAGUES[league]
+    try:
+        if fixture_code:
+            matches = fixtures(fixture_code, key)
+        else:
+            matches = [] if history_code.startswith("X_") else listed_fixtures(history_code)
+            names = load(history_code, pd.Timestamp.today() + pd.Timedelta(days=1))
+            names = names[names["when"] > pd.Timestamp.today() - pd.Timedelta(days=400)]
+            teams = sorted(set(names["HomeTeam"]) | set(names["AwayTeam"]))
+            first = st.selectbox("Home team", teams)
+            second = st.selectbox("Away team", [t for t in teams if t != first])
+            picked = {"id": f"pick-{history_code}-{first}-{second}", "status": "TIMED",
+                      "utcDate": datetime.now(timezone.utc).isoformat(),
+                      "homeTeam": {"name": first}, "awayTeam": {"name": second}}
+            if st.button("Analyse these teams", width="stretch"):
+                st.session_state["picked"] = picked["id"]
+            matches = [picked] + matches
+    except (Exception, SystemExit) as error:
+        st.error(f"Could not get matches: {error}")
+        st.stop()
+    if not matches:
+        st.info("No live or upcoming matches in the next 9 days.")
+    ids = [m["id"] for m in matches]
+    if ids and st.session_state.get("picked") not in ids:
+        st.session_state["picked"] = ids[0]
+    with st.container(height=640):
+        for m in matches:
+            st.button(f"{name_of(m, 'homeTeam')} vs {name_of(m, 'awayTeam')}  \n{kickoff_text(m)}",
+                      key=m["id"], width="stretch",
+                      type="primary" if st.session_state["picked"] == m["id"] else "secondary",
+                      on_click=st.session_state.update, kwargs={"picked": m["id"]})
 
-ids = [m["id"] for m in matches]
-if ids and st.session_state.get("picked") not in ids:
-    st.session_state["picked"] = ids[0]
 match = next((m for m in matches if m["id"] == st.session_state.get("picked")), None)
-
 season = None
 if history_code:
     try:
         season = season_so_far(history_code)
     except (Exception, SystemExit) as error:
-        st.error(f"Could not load the season: {error}")
+        right.error(f"Could not load the season: {error}")
 
-main, side = st.columns([2.1, 1], gap="large")
-
-with main:
-    if not matches:
-        st.info("No live or upcoming matches in the next 9 days.")
+with middle:
     if match:
-        hero(match)
-        analysis_tab, table_tab, form_tab = st.tabs(["Analysis", "Standings", "Last games"])
-        with analysis_tab:
-            if not history_code:
-                st.warning("Fixtures only: this competition has no analysis yet.")
-            else:
-                if is_live(match):
-                    st.warning("This is the pre-match view. It ignores the current score.")
-                try:
-                    with st.spinner("Analysing..."):
-                        analyse(history_code, match)
-                except (Exception, SystemExit) as error:
-                    st.error(f"Analysis failed: {error}")
-        with table_tab:
-            if season is not None and len(season):
-                standings(season)
-            else:
-                st.info("No standings for this competition yet.")
-        with form_tab:
-            if season is not None and len(season):
-                last_games(season, match)
-            else:
-                st.info("No recent games for this competition yet.")
+        home, away = name_of(match, "homeTeam"), name_of(match, "awayTeam")
+        live = match["status"] in ("IN_PLAY", "PAUSED")
+        goals = match.get("score", {}).get("fullTime", {})
+        centre = f"{goals.get('home')} : {goals.get('away')}" if live and goals.get("home") is not None else "vs"
+        show(f"""<div class="card"><div class="score">
+        <div><div class="badge">{esc(home[:2])}</div><b>{esc(home)}</b></div>
+        <div><strong>{centre}</strong><br>{kickoff_text(match)}</div>
+        <div><div class="badge">{esc(away[:2])}</div><b>{esc(away)}</b></div></div></div>""")
+        if not history_code:
+            st.warning("Fixtures only: this competition has no analysis yet.")
+        else:
+            if live:
+                st.warning("This is the pre-match view. It ignores the current score.")
+            try:
+                with st.spinner("Analysing..."):
+                    analyse(history_code, match)
+            except (Exception, SystemExit) as error:
+                st.error(f"Analysis failed: {error}")
 
-with side:
-    show('<div class="upttl">Upcoming matches</div>')
-    choice = st.radio("When", ["Today", "Tomorrow", "This week"], index=2,
-                      horizontal=True, label_visibility="collapsed")
-    shown = pick_filter(matches, choice)
-    if not shown:
-        st.info(f"No matches for {choice.lower()}. Try another day.")
-    with st.container(height=720, border=False):
-        for m in shown:
-            prefix = "sel" if st.session_state.get("picked") == m["id"] else "match"
-            with st.container(key=f"{prefix}_{m['id']}"):
-                upcoming_card(m)
-                st.button("Open", key=f"open_{m['id']}", on_click=st.session_state.update,
-                          kwargs={"picked": m["id"]})
+with right:
+    if season is not None and len(season):
+        table_tab, form_tab = st.tabs(["Standings", "Last games"])
+        with table_tab:
+            standings(season)
+        with form_tab:
+            if match:
+                last_games(season, match)

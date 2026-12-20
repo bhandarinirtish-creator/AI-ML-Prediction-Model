@@ -61,6 +61,10 @@ EXTRA = {   # one file per country
 LEAGUES.update({name: (None, code) for code, name in MORE.items()})
 LEAGUES.update({f"Top league ({name})": (None, f"X_{code}") for code, name in EXTRA.items()})
 LEAGUES["Brasileirão (Brazil)"] = ("BSA", "X_BRA")
+TODAY = "📅 Today, all leagues"
+LEAGUES = {TODAY: ("TODAY", None), **LEAGUES}
+HISTORY_OF = {fixture: history for fixture, history in LEAGUES.values() if fixture}
+NEPAL = timezone(timedelta(hours=5, minutes=45))
 SITE = "https://www.football-data.co.uk/"
 
 LOCK = threading.Lock()   # one analysis at a time, because they share cache files
@@ -132,9 +136,30 @@ def listed_fixtures(code):
         uk = pd.to_datetime(f"{m['Date']} {m['Time']}", dayfirst=True).tz_localize("Europe/London")
         if uk > pd.Timestamp.now(tz="UTC"):
             matches.append({"id": f"{code}-{n}", "utcDate": uk.tz_convert("UTC").isoformat(),
-                            "status": "TIMED", "homeTeam": {"name": m["HomeTeam"]},
+                            "status": "TIMED", "competition": {"code": code, "name": MORE.get(code, code)},
+                            "homeTeam": {"name": m["HomeTeam"]},
                             "awayTeam": {"name": m["AwayTeam"]}})
     return matches
+
+
+@st.cache_data(ttl=60)
+def all_fixtures(key):
+    """Every match in every league that has one today (Nepal date), in kick-off order."""
+    today = datetime.now(NEPAL).date()
+    url = (f"https://api.football-data.org/v4/matches"
+           f"?dateFrom={today - timedelta(days=1)}&dateTo={today + timedelta(days=1)}")
+    request = urllib.request.Request(url, headers={"X-Auth-Token": key})
+    with urllib.request.urlopen(request, timeout=30) as reply:
+        matches = json.load(reply)["matches"]
+    for code in MORE:                      # extra European divisions
+        try:
+            matches += listed_fixtures(code)
+        except Exception:
+            pass
+    keep = ("SCHEDULED", "TIMED", "IN_PLAY", "PAUSED")
+    mine = [m for m in matches if m["status"] in keep and
+            datetime.fromisoformat(m["utcDate"].replace("Z", "+00:00")).astimezone(NEPAL).date() == today]
+    return sorted(mine, key=lambda m: m["utcDate"])
 
 
 def analyse(history_code, match):
@@ -335,7 +360,9 @@ with left:
     league = st.selectbox("League", found)
     fixture_code, history_code = LEAGUES[league]
     try:
-        if fixture_code:
+        if fixture_code == "TODAY":
+            matches = all_fixtures(key)
+        elif fixture_code:
             matches = fixtures(fixture_code, key)
         else:
             matches = [] if history_code.startswith("X_") else listed_fixtures(history_code)
@@ -354,18 +381,22 @@ with left:
         st.error(f"Could not get matches: {error}")
         st.stop()
     if not matches:
-        st.info("No live or upcoming matches in the next 9 days.")
+        st.info("No matches found for this choice.")
     ids = [m["id"] for m in matches]
     if ids and st.session_state.get("picked") not in ids:
         st.session_state["picked"] = ids[0]
     with st.container(height=640):
         for m in matches:
-            st.button(f"{with_logo(m, 'homeTeam')} vs {with_logo(m, 'awayTeam')}  \n{kickoff_text(m)}",
+            st.button(f"{with_logo(m, 'homeTeam')} vs {with_logo(m, 'awayTeam')}  \n{kickoff_text(m)}"
+                      + (f" · {m['competition']['name']}" if league == TODAY and m.get("competition") else ""),
                       key=m["id"], width="stretch",
                       type="primary" if st.session_state["picked"] == m["id"] else "secondary",
                       on_click=st.session_state.update, kwargs={"picked": m["id"]})
 
 match = next((m for m in matches if m["id"] == st.session_state.get("picked")), None)
+if league == TODAY and match:
+    code = match.get("competition", {}).get("code")
+    history_code = HISTORY_OF.get(code) or (code if code in MORE else None)
 season = None
 if history_code:
     try:

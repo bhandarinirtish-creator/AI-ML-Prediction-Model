@@ -261,6 +261,40 @@ def last_games(data, match):
         show(f'<div class="card"><h3>{esc(team)}, last 5</h3>{lines}</div>')
 
 
+@st.cache_data(ttl=300)
+def lineup_of(match_id, key):
+    """Starting players and formation. Only paid football-data.org plans send these."""
+    request = urllib.request.Request(f"https://api.football-data.org/v4/matches/{match_id}",
+                                     headers={"X-Auth-Token": key, "X-Unfold-Lineups": "true"})
+    with urllib.request.urlopen(request, timeout=30) as reply:
+        match = json.load(reply)
+    return {side: {"formation": match[side].get("formation"),
+                   "start": match[side].get("lineup") or [],
+                   "bench": match[side].get("bench") or []} for side in ("homeTeam", "awayTeam")}
+
+
+def show_lineups(match, key):
+    if not isinstance(match["id"], int):
+        st.info("Lineups are not available for this competition.")
+        return
+    try:
+        both = lineup_of(match["id"], key)
+    except OSError:
+        st.info("Could not load lineups.")
+        return
+    if not both["homeTeam"]["start"] and not both["awayTeam"]["start"]:
+        st.info("Lineup not available. It is announced about an hour before kick-off, "
+                "and the free plan never includes it.")
+        return
+    for side in ("homeTeam", "awayTeam"):
+        team = both[side]
+        players = "".join(f'<p class="row"><span>{esc(p.get("shirtNumber") or "")} {esc(p.get("name", ""))}</span>'
+                          f'<b>{esc(p.get("position") or "")}</b></p>' for p in team["start"])
+        bench = ", ".join(esc(p.get("name", "")) for p in team["bench"])
+        show(f'<div class="card"><h3>{esc(name_of(match, side))} {esc(team["formation"] or "")}</h3>{players}'
+             + (f"<p><small>Bench: {bench}</small></p>" if bench else "") + "</div>")
+
+
 def name_of(match, side):
     return match[side].get("shortName") or match[side].get("name") or "To be decided"
 
@@ -426,8 +460,11 @@ with middle:
                 st.error(f"Analysis failed: {error}")
 
 with right:
+    table_tab, form_tab, lineup_tab = st.tabs(["Standings", "Last games", "Lineups"])
+    with lineup_tab:
+        if match:
+            show_lineups(match, key)
     if season is not None and len(season):
-        table_tab, form_tab = st.tabs(["Standings", "Last games"])
         with table_tab:
             logos = team_logos(matches, set(season["HomeTeam"]) | set(season["AwayTeam"]))
             standings(season, logos)
